@@ -1,0 +1,200 @@
+Strategy B: Per-segment diarization after Whisper transcription
+
+This strategy:
+1. Runs Whisper transcription first to get segments
+2. For EACH segment, extracts the corresponding audio and runs pyannote
+3. Simple integration but less accurate (short segments lose speaker context)
+
+Insertion locations:
+- buzz/transcriber/whisper_file_transcriber.py: 
+  - transcribe_openai_whisper: after segment construction (line ~390)
+  - transcribe_faster_whisper: after segment construction (line ~330)
+  - transcribe_hugging_face: after segment construction (line ~250)
+
+Note: This strategy has accuracy limitations because:
+1. Short audio segments may not contain enough speaker characteristics
+2. Consecutive segments from the same speaker may get different labels
+3. Pyannote's VAD may fail on very short segments
+
+diff --git a/buzz/transcriber/whisper_file_transcriber.py b/buzz/transcriber/whisper_file_transcriber.py
+index abc123..def456 100644
+--- a/buzz/transcriber/whisper_file_transcriber.py
++++ b/buzz/transcriber/whisper_file_transcriber.py
+@@ -1,3 +1,4 @@
+ import datetime
+ import json
+ import logging
+@@ -30,6 +31,10 @@ import av
+ import faster_whisper
+ import whisper
+ import stable_whisper
+ from stable_whisper import WhisperResult
++
++from buzz import whisper_audio
++from buzz.transcriber.pyannote_integration import (
++    PyannoteDiarizer, get_dominant_speaker, check_pyannote_available
++)
+ 
+ PROGRESS_REGEX = re.compile(r"\d+(\.\d+)?%")
+ 
+@@ -177,6 +182,75 @@ def check_file_has_audio_stream(file_path: str) -> None:
+     except av.error.FileNotFoundError:
+         raise ValueError("File not found")
+ 
++
++def extract_audio_segment(
++    file_path: str, 
++    start_ms: int, 
++    end_ms: int,
++    sample_rate: int = 16000
++) -> np.ndarray:
++    """
++    Extract a segment of audio from the file.
++    Uses whisper_audio.load_audio and then slices the numpy array.
++    """
++    full_audio = whisper_audio.load_audio(file_path, sr=sample_rate)
++    
++    start_sample = int(start_ms / 1000 * sample_rate)
++    end_sample = int(end_ms / 1000 * sample_rate)
++    
++    start_sample = max(0, start_sample)
++    end_sample = min(len(full_audio), end_sample)
++    
++    return full_audio[start_sample:end_sample]
++
++
++def run_pyannote_per_segment(
++    segments: List[Segment],
++    file_path: str,
++    device: str = "cuda"
++) -> List[Segment]:
++    """
++    STRATEGY B: Run pyannote diarization on each segment individually.
++    
++    WARNING: This strategy has limitations:
++    - Short segments may not provide enough speaker context
++    - Consecutive segments from same speaker may get different IDs
++    - Higher memory usage (model loaded repeatedly or kept in memory)
++    """
++    if not check_pyannote_available():
++        return segments
++    
++    if not segments:
++        return segments
++    
++    logging.info(f"Running per-segment diarization (Strategy B) on {len(segments)} segments")
++    
++    diarizer = None
++    try:
++        diarizer = PyannoteDiarizer(device=device)
++        
++        for i, segment in enumerate(segments):
++            segment_duration = segment.end - segment.start
++            
++            if segment_duration < 500:
++                logging.debug(f"Segment {i} too short ({segment_duration}ms), skipping diarization")
++                segment.speaker = "Unknown"
++                continue
++            
++            try:
++                audio_segment = extract_audio_segment(
++                    file_path, 
++                    segment.start, 
++                    segment.end
++                )
++                
++                if len(audio_segment) < 1000:
++                    segment.speaker = "Unknown"
++                    continue
++                
++                speaker_turns = diarizer.diarize_array(
++                    audio_segment,
++                    sample_rate=16000,
++                    num_speakers=2
++                )
++                
++                if speaker_turns:
++                    dominant_speaker = get_dominant_speaker(
++                        speaker_turns,
++                        0,
++                        segment_duration
++                    )
++                    segment.speaker = dominant_speaker or "Unknown"
++                else:
++                    segment.speaker = "Unknown"
++                    
++            except Exception as e:
++                logging.warning(f"Failed to diarize segment {i}: {e}")
++                segment.speaker = "Unknown"
++                
++                if (i + 1) % 10 == 0:
++                    progress = int((i + 1) / len(segments) * 100)
++                    sys.stderr.write(f"Diarization progress: {progress}%\n")
++        
++        logging.info("Per-segment diarization complete")
++        return segments
++        
++    finally:
++        if diarizer:
++            diarizer.cleanup()
++
+ 
+ class WhisperFileTranscriber(FileTranscriber):
+     """WhisperFileTranscriber transcribes an audio file to text, writes the text to a file, and then opens the file
+@@ -355,6 +429,25 @@ class WhisperFileTranscriber(FileTranscriber):
+             return [
+                 Segment(
+                     start=int(word.start * 1000),
+                     end=int(word.end * 1000),
+                     text=word.word.strip(),
+                     translation=""
+                 )
+                 for segment in result.segments
+                 for word in segment.words
+             ]
+ 
+         result: dict = model.transcribe(
+             audio=whisper_audio.load_audio(task.file_path),
+             language=task.transcription_options.language,
+             task=task.transcription_options.task.value,
+             temperature=task.transcription_options.temperature,
+             initial_prompt=task.transcription_options.initial_prompt,
+             verbose=False,
+             fp16=False,
+         )
+         segments = result.get("segments")
+-        return [
+-            Segment(
+-                start=int(segment.get("start") * 1000),
+-                end=int(segment.get("end") * 1000),
+-                text=segment.get("text"),
+-                translation=""
+-            )
+-            for segment in segments
+-        ]
++        
++        base_segments = [
++            Segment(
++                start=int(segment.get("start") * 1000),
++                end=int(segment.get("end") * 1000),
++                text=segment.get("text"),
++                translation=""
++            )
++            for segment in segments
++        ]
++        
++        if os.getenv("BUZZ_ENABLE_DIARIZATION", "false").lower() == "true":
++            force_cpu = os.getenv("BUZZ_FORCE_CPU", "false")
++            use_cuda = torch.cuda.is_available() and force_cpu == "false"
++            device = "cuda" if use_cuda else "cpu"
++            sys.stderr.write("Running per-segment diarization (Strategy B)...\n")
++            base_segments = run_pyannote_per_segment(
++                base_segments, 
++                task.file_path,
++                device=device
++            )
++        
++        return base_segments
+ 
+     def stop(self):
+         self.stopped = True

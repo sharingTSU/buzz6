@@ -1,0 +1,129 @@
+Strategy A: Pre-analysis with pyannote before Whisper transcription
+
+This strategy:
+1. Runs pyannote on the entire audio BEFORE Whisper transcription
+2. Maps speaker labels to Whisper segments using timestamp overlap
+3. Lower memory usage (models loaded serially)
+4. Better diarization accuracy (full audio context)
+
+Insertion locations:
+- buzz/transcriber/whisper_file_transcriber.py: transcribe_whisper method
+  - After audio validation (line ~183)
+  - Before calling specific transcription methods (line ~186)
+
+diff --git a/buzz/transcriber/whisper_file_transcriber.py b/buzz/transcriber/whisper_file_transcriber.py
+index abc123..def456 100644
+--- a/buzz/transcriber/whisper_file_transcriber.py
++++ b/buzz/transcriber/whisper_file_transcriber.py
+@@ -1,3 +1,4 @@
+ import datetime
+ import json
+ import logging
+@@ -29,6 +30,8 @@ import av
+ import faster_whisper
+ import whisper
+ import stable_whisper
++from stable_whisper import WhisperResult
+ 
++from buzz.transcriber.pyannote_integration import (
++    PyannoteDiarizer, map_speakers_to_segments, check_pyannote_available
++)
+ 
+ PROGRESS_REGEX = re.compile(r"\d+(\.\d+)?%")
+ 
+@@ -177,6 +182,36 @@ def check_file_has_audio_stream(file_path: str) -> None:
+     except av.error.FileNotFoundError:
+         raise ValueError("File not found")
+ 
++
++def run_pyannote_pre_analysis(task: FileTranscriptionTask) -> Optional[List]:
++    """
++    Run pyannote diarization on the entire audio file before transcription.
++    Returns list of SpeakerTurn objects or None if pyannote is not available.
++    """
++    if not check_pyannote_available():
++        logging.debug("Pyannote not available, skipping speaker diarization")
++        return None
++    
++    force_cpu = os.getenv("BUZZ_FORCE_CPU", "false")
++    use_cuda = torch.cuda.is_available() and force_cpu == "false"
++    device = "cuda" if use_cuda else "cpu"
++    
++    try:
++        logging.info(f"Running pyannote speaker diarization (Strategy A) on {task.file_path}")
++        diarizer = PyannoteDiarizer(device=device)
++        
++        num_speakers = os.getenv("BUZZ_NUM_SPEAKERS")
++        kwargs = {}
++        if num_speakers and num_speakers.isdigit():
++            kwargs["num_speakers"] = int(num_speakers)
++        
++        speaker_turns = diarizer.diarize(task.file_path, **kwargs)
++        diarizer.cleanup()
++        
++        logging.info(f"Pyannote diarization complete: {len(speaker_turns)} speaker turns")
++        return speaker_turns
++    except Exception as e:
++        logging.error(f"Pyannote diarization failed: {e}", exc_info=True)
++        return None
++
+ 
+ class WhisperFileTranscriber(FileTranscriber):
+     """WhisperFileTranscriber transcribes an audio file to text, writes the text to a file, and then opens the file
+@@ -216,6 +251,9 @@ class WhisperFileTranscriber(FileTranscriber):
+     @classmethod
+     def transcribe_whisper(
+         cls, stderr_conn: Connection, task: FileTranscriptionTask
+     ) -> None:
++        speaker_turns = None
++        
+         # Patch subprocess on Windows to prevent console window flash
+         # This is needed because multiprocessing spawns a new process without the main process patches
+         if sys.platform == "win32":
+@@ -239,6 +277,22 @@ class WhisperFileTranscriber(FileTranscriber):
+             check_file_has_audio_stream(task.file_path)
+ 
+             with pipe_stderr(stderr_conn):
++                # ============================================
++                # STRATEGY A: Run pyannote BEFORE transcription
++                # This gives pyannote full audio context for better accuracy
++                # Models are loaded serially to save memory
++                # ============================================
++                if os.getenv("BUZZ_ENABLE_DIARIZATION", "false").lower() == "true":
++                    sys.stderr.write("Running speaker diarization (Strategy A)...\n")
++                    sys.stderr.write("5%\n")
++                    
++                    speaker_turns = run_pyannote_pre_analysis(task)
++                    
++                    if speaker_turns:
++                        sys.stderr.write(f"Detected {len(set(t.speaker for t in speaker_turns))} speakers\n")
++                    sys.stderr.write("10%\n")
++                
+                 if task.transcription_options.model.model_type == ModelType.WHISPER_CPP:
+                     segments = cls.transcribe_whisper_cpp(task)
+                 elif task.transcription_options.model.model_type == ModelType.HUGGING_FACE:
+@@ -263,6 +317,24 @@ class WhisperFileTranscriber(FileTranscriber):
+                 else:
+                     raise Exception(
+                         f"Invalid model type: {task.transcription_options.model.model_type}"
+                     )
++                
++                # ============================================
++                # STRATEGY A: Map speakers to segments
++                # Use timestamp overlap to assign speaker labels
++                # ============================================
++                if speaker_turns:
++                    sys.stderr.write("Mapping speakers to transcription segments...\n")
++                    
++                    overlap_threshold = float(os.getenv("BUZZ_SPEAKER_OVERLAP_THRESHOLD", "0.5"))
++                    segments = map_speakers_to_segments(
++                        segments, 
++                        speaker_turns, 
++                        overlap_threshold=overlap_threshold
++                    )
++                    
++                    speakers_found = set(getattr(s, 'speaker', None) for s in segments)
++                    logging.info(f"Assigned speakers: {speakers_found - {None}}")
+ 
+                 segments_json = json.dumps(segments, ensure_ascii=True, default=vars)
+                 sys.stderr.write(f"segments = {segments_json}\n")
