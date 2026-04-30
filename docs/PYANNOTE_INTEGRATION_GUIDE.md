@@ -35,9 +35,24 @@ uv sync
 # 安装 pyannote.audio (额外依赖)
 pip install pyannote.audio>=3.3.0
 
+# 安装测试脚本可选依赖
+pip install psutil  # 可选，用于更准确的内存测量
+
 # 验证安装
 python -c "import pyannote.audio; print('pyannote.audio version:', pyannote.audio.__version__)"
 ```
+
+**验证安装是否正确**:
+```bash
+# 运行验证脚本
+python scripts/verify_pyannote_setup.py
+```
+
+这将检查：
+- pyannote.audio 是否安装
+- HuggingFace token 是否设置
+- Buzz 的 pyannote_integration 模块是否可用
+- Segment 类是否已扩展
 
 ### 2. 获取 HuggingFace Token
 

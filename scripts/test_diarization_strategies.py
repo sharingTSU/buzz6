@@ -16,7 +16,6 @@ import time
 import json
 import subprocess
 import tracemalloc
-import psutil
 from dataclasses import dataclass, asdict
 from typing import List, Optional
 from pathlib import Path
@@ -24,6 +23,13 @@ from datetime import datetime
 
 import torch
 import numpy as np
+
+try:
+    import psutil
+    PSUTIL_AVAILABLE = True
+except ImportError:
+    PSUTIL_AVAILABLE = False
+    print("psutil not installed, using tracemalloc for memory measurements")
 
 
 @dataclass
@@ -72,8 +78,12 @@ class StrategyTestRunner:
                 return 0.0
     
     def measure_memory(self) -> float:
-        process = psutil.Process(os.getpid())
-        return process.memory_info().rss / (1024 * 1024)
+        if PSUTIL_AVAILABLE:
+            process = psutil.Process(os.getpid())
+            return process.memory_info().rss / (1024 * 1024)
+        else:
+            current, peak = tracemalloc.get_traced_memory()
+            return peak / (1024 * 1024)
     
     def measure_gpu_memory(self) -> Optional[float]:
         if torch.cuda.is_available():
