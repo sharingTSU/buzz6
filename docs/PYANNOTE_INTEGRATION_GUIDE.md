@@ -764,7 +764,11 @@ buzz/transcriber/
 └── pyannote_integration.py           # 新增: pyannote 集成辅助模块
 
 scripts/
-└── test_diarization_strategies.py    # 新增: 性能测试脚本
+├── test_diarization_strategies.py    # 新增: 性能测试脚本
+└── verify_pyannote_setup.py          # 新增: 安装验证脚本
+
+docs/
+└── PYANNOTE_INTEGRATION_GUIDE.md     # 本文档
 ```
 
 ---

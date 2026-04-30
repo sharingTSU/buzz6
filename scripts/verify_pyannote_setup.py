@@ -6,6 +6,16 @@ Simple verification script to check if pyannote integration is set up correctly.
 import os
 import sys
 
+# Add project root to Python path
+# Script is in scripts/, so parent directory is project root containing buzz/
+script_dir = os.path.dirname(os.path.abspath(__file__))
+project_root = os.path.dirname(script_dir)
+
+if project_root not in sys.path:
+    sys.path.insert(0, project_root)
+    print(f"Added project root to Python path: {project_root}")
+
+
 def check_imports():
     print("=" * 60)
     print("Checking pyannote integration setup...")

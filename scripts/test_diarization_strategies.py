@@ -12,6 +12,16 @@ Environment: Ubuntu 22.04, Python 3.12
 
 import os
 import sys
+
+# Add project root to Python path
+# Script is in scripts/, so parent directory is project root containing buzz/
+script_dir = os.path.dirname(os.path.abspath(__file__))
+project_root = os.path.dirname(script_dir)
+
+if project_root not in sys.path:
+    sys.path.insert(0, project_root)
+    print(f"Added project root to Python path: {project_root}")
+
 import time
 import json
 import subprocess
